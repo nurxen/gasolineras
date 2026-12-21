@@ -3,8 +3,11 @@
 'use strict';
 
 // ---------------------------------------------------------------- Constantes
-const APP_VERSION = '1.10.0';
+const APP_VERSION = '1.10.1';
 const NOVEDADES = {
+  '1.10.1': [
+    '🔧 El Ministerio ha cambiado la dirección desde la que da los precios y la app había dejado de actualizarse. <b>Arreglado</b>: ya usa la nueva y, si el Ministerio no da los precios del momento, enseña los del último día completo y te lo avisa.',
+  ],
   '1.10.0': [
     '💌 <b>Pásasela a alguien</b>: en Ajustes (y en la ayuda) hay un mensaje listo para mandar por WhatsApp a familia y amigos, o un código QR para que lo escaneen con la cámara.',
     '🚗 Bajo el nombre de la app aparece <b>tu coche</b>. Tócalo para cambiarlo.',
@@ -80,7 +83,10 @@ const FUEL_NAMES = {
 const FUEL_SHORT = { g95: '95', g95p: '95+', e10: 'E10', g98: '98', dsl: 'Diésel', dslp: 'Diésel+', hvo: 'HVO', glp: 'GLP', gnc: 'GNC', adb: 'AdBlue' };
 const ES_GASOLINA = (f) => ['g95', 'g95p', 'e10', 'g98'].includes(f);
 const SOCKET_NAMES = { ccs: 'CCS2', t2: 'Tipo 2', t2c: 'Tipo 2 (cable)', chademo: 'CHAdeMO', schuko: 'Schuko', tesla: 'Tesla' };
-const MITECO_URL = 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/';
+const MITECO_HOSTS = [
+  'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+  'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+];
 const MITECO_FUELS = {
   g95: 'Precio Gasolina 95 E5', g95p: 'Precio Gasolina 95 E5 Premium', e10: 'Precio Gasolina 95 E10',
   g98: 'Precio Gasolina 98 E5', dsl: 'Precio Gasoleo A', dslp: 'Precio Gasoleo Premium',
@@ -239,7 +245,7 @@ function horarioHoy(h, fecha = new Date()) {
 // ---------------------------------------------------------------- Carga de datos
 function cargarEstaciones(j) {
   const F = j.fuels;
-  S.fecha = j.fecha; S.provs = j.provs || {};
+  S.fecha = j.fecha; S.fuente = j.fuente || 'hoy'; S.provs = j.provs || {};
   S.est = j.est.map((r) => {
     const p = {};
     F.forEach((f, i) => { if (r[10 + i]) p[f] = r[10 + i]; });
@@ -257,7 +263,23 @@ function mitecoACompacto(api) {
     provs[e['IDProvincia']] = e['Provincia'];
     est.push([+e['IDEESS'], (e['Rótulo'] || '').trim(), lat, lon, e['Dirección'], e['Localidad'], e['C.P.'], e['IDProvincia'], e['Horario'], e['Margen'], ...pre]);
   }
-  return { fecha: api.Fecha, fuels, provs, est };
+  return { fecha: api.Fecha, fuente: api._fuente || 'hoy', fuels, provs, est };
+}
+async function mitecoDirecto() {
+  // precios del momento; si el Ministerio no los da, los del último día completo (histórico)
+  const dia = (n) => { const [y, m, d] = new Date(Date.now() - n * 864e5).toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }).split('-'); return `${d}-${m}-${y}`; };
+  const urls = [...MITECO_HOSTS.map((h) => [h + 'EstacionesTerrestres/', 'hoy']), ...[1, 2].flatMap((n) => MITECO_HOSTS.map((h) => [h + 'EstacionesTerrestresHist/' + dia(n), 'historico']))];
+  for (const [u, fuente] of urls) {
+    try {
+      const r = await fetch(u, { headers: { Accept: 'application/json' } });
+      if (!r.ok) continue;
+      const j = await r.json();
+      if (!Array.isArray(j.ListaEESSPrecio) || j.ListaEESSPrecio.length < 1000) continue;
+      j._fuente = fuente;
+      return mitecoACompacto(j);
+    } catch {}
+  }
+  throw new Error('Ministerio sin datos');
 }
 async function desdeCache(ruta) {
   // última copia guardada por el service worker (para pintar al instante)
@@ -277,8 +299,10 @@ async function datos(forzarDirecto = false) {
     // Sin fichero publicado (o forzado): consulta directa a la API oficial
     try {
       toast('Descargando precios directamente del Ministerio…');
-      const r = await fetch(MITECO_URL, { headers: { Accept: 'application/json' } });
-      cargarEstaciones(mitecoACompacto(await r.json()));
+      const j = await mitecoDirecto();
+      // solo si es más reciente que lo que ya tenemos
+      if (!S.est.length || fechaNum(j.fecha) >= fechaNum(S.fecha)) cargarEstaciones(j);
+      else toast('El Ministerio no tiene precios más nuevos ahora mismo');
     } catch (e2) {
       if (!S.est.length) { $('#lista').innerHTML = `<div class="empty"><b>No hay conexión</b>No se pudieron descargar los precios. Inténtalo de nuevo en un momento.</div>`; }
       else toast('Sin conexión: mostrando los últimos precios guardados');
@@ -287,6 +311,12 @@ async function datos(forzarDirecto = false) {
   }
   S.cargado = Date.now();
   render();
+  // Si lo publicado es viejo (p. ej. el servidor de GitHub no llega al Ministerio), el móvil lo pide directamente, una vez
+  const h = minutosDatos() / 60;
+  if (!forzarDirecto && !S.directoHecho && (S.fuente === 'historico' ? h > 50 : h > 12)) {
+    S.directoHecho = true;
+    mitecoDirecto().then((j) => { if (fechaNum(j.fecha) > fechaNum(S.fecha)) { cargarEstaciones(j); render(); toast('Precios actualizados desde el Ministerio'); } }).catch(() => {});
+  }
 }
 async function cargadores() {
   if (S.pts || S.ptsCargando) return;
@@ -723,10 +753,18 @@ function minutosDatos() {
   const m = /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2})/.exec(S.fecha || '');
   return m ? (Date.now() - new Date(+m[3], m[2] - 1, +m[1], +m[4], +m[5]).getTime()) / 60000 : 0;
 }
+function fechaNum(f) {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})(?: (\d{1,2}):(\d{2}))?/.exec(f || '');
+  return m ? new Date(+m[3], m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0)).getTime() : 0;
+}
 function avisoDatos() {
   const h = minutosDatos() / 60;
+  if (S.fuente === 'historico' && h < 56) {
+    const dia = (S.fecha || '').slice(0, 5);
+    return `<div class="geoaviso">📅 Precios del <b>${dia}</b> (último día completo): ahora mismo el Ministerio no está dando los del momento. Se actualizarán solos en cuanto vuelva.</div>`;
+  }
   if (h > 8 && S.cfg.sencillo) return `<div class="geoaviso">⏰ Estos precios son de ${haceCuanto()} y pueden haber cambiado. <button id="directo">Actualizar precios</button></div>`;
-  return h > 8 ? `<div class="geoaviso">⏰ Los precios son de ${haceCuanto()}. Puede que las actualizaciones automáticas de GitHub estén pausadas: entra en la pestaña <b>Actions</b> del repositorio y pulsa <b>Enable workflow</b>. <button id="directo">Descargar ahora del Ministerio</button></div>` : '';
+  return h > 8 ? `<div class="geoaviso">⏰ Los precios son de ${haceCuanto()}. Puede que el Ministerio no esté publicando precios o que las actualizaciones automáticas de GitHub estén pausadas (pestaña <b>Actions</b> del repositorio). <button id="directo">Descargar ahora del Ministerio</button></div>` : '';
 }
 function haceCuanto() {
   const m = /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2})/.exec(S.fecha || '');

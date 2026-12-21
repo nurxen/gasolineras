@@ -13,8 +13,28 @@ const args = Object.fromEntries(
 const OUT = args.out || 'app/data';
 const HIST = args.hist || '.datos';
 const DIAS_HIST = 90;
-const URL_API =
-  'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/';
+// En diciembre de 2026 el Ministerio cambió de dirección: la antigua (sedeaplicaciones.minetur.gob.es)
+// da error 503 y la nueva (energia.serviciosmin.gob.es) a veces devuelve la lista de hoy vacía.
+// Probamos varias fuentes oficiales por orden; el histórico da los precios completos del último día cerrado.
+const HOSTS = [
+  'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+  'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/',
+];
+const PREV_URL = args.prev; // copia publicada anteriormente (por si todo falla)
+
+function diaMadrid(menosDias) {
+  // fecha dd-mm-aaaa en horario peninsular
+  const d = new Date(Date.now() - menosDias * 86400000);
+  const [y, m, dd] = d.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }).split('-');
+  return `${dd}-${m}-${y}`;
+}
+function fuentes() {
+  const f = [];
+  for (const h of HOSTS) f.push({ url: h + 'EstacionesTerrestres/', tipo: 'hoy' });
+  for (const dias of [1, 2])
+    for (const h of HOSTS) f.push({ url: h + 'EstacionesTerrestresHist/' + diaMadrid(dias), tipo: 'historico' });
+  return f;
+}
 
 // clave corta -> campo de la API
 export const FUELS = {
@@ -38,28 +58,57 @@ const num = (s) => {
   return Number.isFinite(n) ? n : null;
 };
 
+async function pedir(url) {
+  const r = await fetch(url, {
+    headers: { Accept: 'application/json', 'User-Agent': 'gasolineras-pwa (GitHub Actions)' },
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const j = JSON.parse((await r.text()).replace(/^\uFEFF/, ''));
+  const n = Array.isArray(j.ListaEESSPrecio) ? j.ListaEESSPrecio.length : 0;
+  if (n < 1000) throw new Error(`respuesta incompleta (${n} estaciones)`);
+  return j;
+}
+
 async function descargar() {
-  if (args.input) return JSON.parse((await fs.readFile(args.input, 'utf8')).replace(/^﻿/, ''));
-  let ultimoError;
-  for (let intento = 1; intento <= 4; intento++) {
-    try {
-      const r = await fetch(URL_API, {
-        headers: { Accept: 'application/json', 'User-Agent': 'gasolineras-pwa (GitHub Actions)' },
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const txt = (await r.text()).replace(/^﻿/, '');
-      const j = JSON.parse(txt);
-      if (!Array.isArray(j.ListaEESSPrecio) || j.ListaEESSPrecio.length < 1000)
-        throw new Error('Respuesta incompleta');
-      return j;
-    } catch (e) {
-      ultimoError = e;
-      console.warn(`Intento ${intento} fallido: ${e.message}`);
-      await new Promise((res) => setTimeout(res, 15000 * intento));
+  if (args.input) return JSON.parse((await fs.readFile(args.input, 'utf8')).replace(/^\uFEFF/, ''));
+  for (let ronda = 1; ronda <= 2; ronda++) {
+    for (const f of fuentes()) {
+      try {
+        const j = await pedir(f.url);
+        console.log(`OK: ${f.url} (${j.ListaEESSPrecio.length} estaciones, ${j.Fecha})`);
+        j._fuente = f.tipo;
+        return j;
+      } catch (e) {
+        console.warn(`Falla ${f.url}: ${e.message}`);
+      }
     }
+    if (ronda === 1) await new Promise((res) => setTimeout(res, 20000));
   }
-  throw ultimoError;
+  return null;
+}
+
+// Si el Ministerio no responde: se vuelve a publicar la última copia buena (no se rompe la web).
+async function conservarAnterior() {
+  await fs.mkdir(OUT, { recursive: true });
+  let txt = null;
+  try {
+    txt = await fs.readFile(path.join(HIST, 'stations.json'), 'utf8');
+  } catch {}
+  if (!txt && PREV_URL) {
+    try {
+      const r = await fetch(PREV_URL, { signal: AbortSignal.timeout(60000) });
+      if (r.ok) txt = await r.text();
+    } catch {}
+  }
+  if (txt) await fs.writeFile(path.join(OUT, 'stations.json'), txt);
+  try {
+    await fs.cp(path.join(HIST, 'hist'), path.join(OUT, 'hist'), { recursive: true });
+    await fs.copyFile(path.join(HIST, 'resumen.json'), path.join(OUT, 'resumen.json'));
+  } catch {}
+  console.log(
+    `::warning::El Ministerio no ha dado precios. Se publica la copia anterior${txt ? ' (' + JSON.parse(txt).fecha + ')' : ' (no había copia: la app los pedirá directamente)'}.`
+  );
 }
 
 async function leerJSON(f, def) {
@@ -83,6 +132,7 @@ const media = (arr) => {
 
 async function main() {
   const api = await descargar();
+  if (!api) return conservarAnterior();
   const lista = api.ListaEESSPrecio;
   const hoy = fechaISO(api.Fecha);
   const provs = {};
@@ -116,6 +166,7 @@ async function main() {
   await fs.mkdir(OUT, { recursive: true });
   const salida = {
     fecha: api.Fecha,
+    fuente: api._fuente || 'hoy', // 'historico' = último día completo (el del momento no estaba disponible)
     generado: new Date().toISOString(),
     campos: ['id', 'rotulo', 'lat', 'lon', 'dir', 'loc', 'cp', 'prov', 'horario', 'margen', ...FUEL_KEYS],
     fuels: FUEL_KEYS,
@@ -123,6 +174,9 @@ async function main() {
     est,
   };
   await fs.writeFile(path.join(OUT, 'stations.json'), JSON.stringify(salida));
+  // copia de seguridad en la rama data, por si otro día falla el Ministerio
+  await fs.mkdir(HIST, { recursive: true });
+  await fs.writeFile(path.join(HIST, 'stations.json'), JSON.stringify(salida));
   console.log(`stations.json: ${est.length} estaciones (${api.Fecha})`);
 
   // ---------- Historial ----------
@@ -133,6 +187,14 @@ async function main() {
   for (const r of est) (porProv[r[7]] ||= []).push(r);
 
   const resumen = await leerJSON(path.join(HIST, 'resumen.json'), { d: [], nac: {}, prov: {} });
+  if (resumen.d.length && hoy < resumen.d[resumen.d.length - 1]) {
+    // datos de un día anterior al último guardado (p. ej. histórico tras un día bueno): no tocar el historial
+    await fs.mkdir(path.join(OUT, 'hist'), { recursive: true });
+    await fs.cp(HDIR, path.join(OUT, 'hist'), { recursive: true });
+    await fs.copyFile(path.join(HIST, 'resumen.json'), path.join(OUT, 'resumen.json'));
+    console.log(`Historial sin cambios (los datos son del ${hoy})`);
+    return;
+  }
   const nuevoDia = resumen.d[resumen.d.length - 1] !== hoy;
   const recorta = (a) => a.slice(-DIAS_HIST);
   const pon = (arr, v, len) => {
